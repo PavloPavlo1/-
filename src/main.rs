@@ -14,6 +14,7 @@ use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const HOST: &str = "be-svitlo.oe.if.ua";
@@ -24,7 +25,9 @@ const ID_SAVE: isize = 101;
 const ID_NOW: isize = 102;
 const ID_TOP: isize = 103;
 const WM_FETCHED: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
 const TIMER_ID: usize = 1;
+const CLASS_NAME: &str = "OutageWidgetWnd";
 
 // індекси елементів керування
 const A_ADDR: usize = 0;
@@ -423,6 +426,7 @@ struct View {
     next: String,
     day: String,
     upd: String,
+    tip: String,
 }
 
 fn day_label(d: i64, today: i64) -> String {
@@ -445,6 +449,7 @@ fn build_view(s: &State, iv: &[(i64, i64)], now: i64) -> View {
         next: String::new(),
         day: String::new(),
         upd: String::new(),
+        tip: String::new(),
     };
     if s.address.is_empty() {
         v.state = "Введіть адресу".into();
@@ -504,6 +509,7 @@ fn build_view(s: &State, iv: &[(i64, i64)], now: i64) -> View {
         }
         v.day = lines.join("\r\n");
     }
+    v.tip = format!("{} {}", v.state, v.next.replace('\n', " ")).trim().to_string();
     let due = s.last_ok + s.interval * 60;
     v.upd = if s.fetching {
         "Оновлення…".into()
@@ -530,6 +536,110 @@ fn notify(text: String) {
             MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND,
         );
     });
+}
+
+// ───────────────────────── Іконка в треї ─────────────────────────
+const ICN: AtomicIsize = AtomicIsize::new(0);
+static ICONS: [AtomicIsize; 3] = [ICN; 3];
+thread_local! {
+    static TRAY_LAST: RefCell<(u32, String)> = RefCell::new((0, String::new()));
+}
+
+unsafe fn make_icon(color: u32) -> HICON {
+    let (r, g, b) = ((color & 0xFF) as u8, ((color >> 8) & 0xFF) as u8, ((color >> 16) & 0xFF) as u8);
+    let mut px = [0u8; 16 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..16 {
+            let (dx, dy) = (x as f32 - 7.5, y as f32 - 7.5);
+            if dx * dx + dy * dy <= 7.4 * 7.4 {
+                let i = (y * 16 + x) * 4;
+                px[i] = b;
+                px[i + 1] = g;
+                px[i + 2] = r;
+                px[i + 3] = 255;
+            }
+        }
+    }
+    let mask = [0u8; 32];
+    let color_bmp = CreateBitmap(16, 16, 1, 32, px.as_ptr() as *const c_void);
+    let mask_bmp = CreateBitmap(16, 16, 1, 1, mask.as_ptr() as *const c_void);
+    let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask_bmp, hbmColor: color_bmp };
+    let icon = CreateIconIndirect(&info);
+    DeleteObject(color_bmp as HGDIOBJ);
+    DeleteObject(mask_bmp as HGDIOBJ);
+    icon
+}
+
+unsafe fn icon_for(color: u32) -> HICON {
+    let slot = match color {
+        0x2B39C0 => 0,
+        0x3D8B2E => 1,
+        _ => 2,
+    };
+    let mut h = ICONS[slot].load(Relaxed) as HICON;
+    if h.is_null() {
+        h = make_icon(match slot {
+            0 => 0x2B39C0,
+            1 => 0x3D8B2E,
+            _ => 0x888888,
+        });
+        ICONS[slot].store(h as isize, Relaxed);
+    }
+    h
+}
+
+unsafe fn tray_notify(hwnd: HWND, msg: u32, color: u32, tip: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = icon_for(color);
+    for (i, c) in tip.encode_utf16().take(120).enumerate() {
+        nid.szTip[i] = c;
+    }
+    Shell_NotifyIconW(msg, &nid);
+}
+
+fn tray_update(hwnd: HWND, color: u32, tip: &str, add: bool) {
+    let changed = TRAY_LAST.with(|t| {
+        let mut t = t.borrow_mut();
+        let ch = add || t.0 != color || t.1 != tip;
+        if ch {
+            *t = (color, tip.to_string());
+        }
+        ch
+    });
+    if changed {
+        unsafe {
+            tray_notify(hwnd, if add { NIM_ADD } else { NIM_MODIFY }, color, tip);
+        }
+    }
+}
+
+unsafe fn show_window(hwnd: HWND) {
+    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+}
+
+unsafe fn tray_menu(hwnd: HWND) {
+    let m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, w("Відкрити").as_ptr());
+    AppendMenuW(m, MF_STRING, 2, w("Вийти").as_ptr());
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, null());
+    DestroyMenu(m);
+    match cmd {
+        1 => show_window(hwnd),
+        2 => {
+            DestroyWindow(hwnd);
+        }
+        _ => {}
+    }
 }
 
 // ───────────────────────── Логіка таймера ─────────────────────────
@@ -589,6 +699,7 @@ fn tick(hwnd: HWND) {
     set_text(L_DAY, &view.day);
     set_text(L_UPD, &view.upd);
     STATE_COLOR.store(view.color, Relaxed);
+    tray_update(hwnd, view.color, &view.tip, false);
     unsafe {
         InvalidateRect(hw(L_STATE), null(), 1);
     }
@@ -612,7 +723,7 @@ fn tick(hwnd: HWND) {
 }
 
 fn apply(hwnd: HWND) {
-    let addr = get_text(A_ADDR).trim().to_string();
+    let addr = get_text(A_ADDR).split(',').map(|x| x.trim()).collect::<Vec<_>>().join(",");
     let interval = get_text(A_INT).trim().parse::<i64>().ok().map(|x| x.clamp(5, 1440));
     let mut warn: Vec<i64> = get_text(A_WARN)
         .split(',')
@@ -730,8 +841,8 @@ unsafe fn on_create(hwnd: HWND) {
         ctl("EDIT", &interval, edit | ES_NUMBER as u32, (94, 62, 46, 24), hwnd, 0, f) as isize,
         Relaxed,
     );
-    ctl("STATIC", "Попередити (хв):", 0, (152, 64, 112, 20), hwnd, 0, f);
-    HW[A_WARN].store(ctl("EDIT", &warn, edit, (266, 62, 90, 24), hwnd, 0, f) as isize, Relaxed);
+    ctl("STATIC", "Попередити (хв):", 0, (150, 64, 126, 20), hwnd, 0, f);
+    HW[A_WARN].store(ctl("EDIT", &warn, edit, (280, 62, 90, 24), hwnd, 0, f) as isize, Relaxed);
     ctl("BUTTON", "Зберегти", tab | BS_DEFPUSHBUTTON as u32, (10, 94, 90, 28), hwnd, ID_SAVE, f);
     ctl("BUTTON", "Оновити зараз", tab | BS_PUSHBUTTON as u32, (106, 94, 110, 28), hwnd, ID_NOW, f);
     let cb = ctl("BUTTON", "Поверх вікон", tab | BS_AUTOCHECKBOX as u32, (228, 96, 150, 24), hwnd, ID_TOP, f);
@@ -757,7 +868,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_CREATE => {
             on_create(hwnd);
+            tray_update(hwnd, 0x888888, "Світло", true);
             tick(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE); // згортаємо в трей, програма продовжує працювати
+            0
+        }
+        WM_TRAY => {
+            match (lp & 0xFFFF) as u32 {
+                WM_LBUTTONUP => show_window(hwnd),
+                WM_RBUTTONUP => tray_menu(hwnd),
+                _ => {}
+            }
             0
         }
         WM_COMMAND => {
@@ -801,6 +925,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DESTROY => {
+            tray_notify(hwnd, NIM_DELETE, 0x888888, "");
             PostQuitMessage(0);
             0
         }
@@ -812,11 +937,15 @@ fn main() {
     unsafe {
         let _mx = CreateMutexW(null(), 0, w("Local\\OutageWidgetSingleton").as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            let other = FindWindowW(w(CLASS_NAME).as_ptr(), null());
+            if !other.is_null() {
+                show_window(other);
+            }
             return;
         }
         ST.with(|c| *c.borrow_mut() = load_state());
         let hi = GetModuleHandleW(null());
-        let cls = w("OutageWidgetWnd");
+        let cls = w(CLASS_NAME);
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(wndproc),
@@ -837,7 +966,7 @@ fn main() {
             0,
             cls.as_ptr(),
             w("Світло • Прикарпаття").as_ptr(),
-            style | WS_VISIBLE,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             r.right - r.left,
@@ -849,6 +978,9 @@ fn main() {
         );
         if hwnd.is_null() {
             return;
+        }
+        if !std::env::args().any(|a| a == "--hidden") {
+            ShowWindow(hwnd, SW_SHOW);
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
