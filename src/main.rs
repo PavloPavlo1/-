@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Networking::WinHttp::*;
@@ -42,6 +42,9 @@ const L_UPD: usize = 8;
 const ZERO: AtomicIsize = AtomicIsize::new(0);
 static HW: [AtomicIsize; 9] = [ZERO; 9];
 static STATE_COLOR: AtomicU32 = AtomicU32::new(0x888888);
+static TRAY_OK: AtomicBool = AtomicBool::new(false);
+static TRAY_ERR: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 
 fn hw(i: usize) -> HWND {
     HW[i].load(Relaxed) as HWND
@@ -583,12 +586,16 @@ unsafe fn icon_for(color: u32) -> HICON {
             1 => 0x3D8B2E,
             _ => 0x888888,
         });
+        if h.is_null() {
+            // запасний варіант: стандартна системна іконка
+            return LoadIconW(null_mut(), IDI_APPLICATION);
+        }
         ICONS[slot].store(h as isize, Relaxed);
     }
     h
 }
 
-unsafe fn tray_notify(hwnd: HWND, msg: u32, color: u32, tip: &str) {
+unsafe fn tray_notify(hwnd: HWND, msg: u32, color: u32, tip: &str) -> bool {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -599,21 +606,30 @@ unsafe fn tray_notify(hwnd: HWND, msg: u32, color: u32, tip: &str) {
     for (i, c) in tip.encode_utf16().take(120).enumerate() {
         nid.szTip[i] = c;
     }
-    Shell_NotifyIconW(msg, &nid);
+    let ok = Shell_NotifyIconW(msg, &nid) != 0;
+    if !ok {
+        TRAY_ERR.store(GetLastError(), Relaxed);
+    }
+    ok
 }
 
-fn tray_update(hwnd: HWND, color: u32, tip: &str, add: bool) {
+fn tray_update(hwnd: HWND, color: u32, tip: &str) {
     let changed = TRAY_LAST.with(|t| {
         let mut t = t.borrow_mut();
-        let ch = add || t.0 != color || t.1 != tip;
+        let ch = t.0 != color || t.1 != tip;
         if ch {
             *t = (color, tip.to_string());
         }
         ch
     });
-    if changed {
-        unsafe {
-            tray_notify(hwnd, if add { NIM_ADD } else { NIM_MODIFY }, color, tip);
+    unsafe {
+        if !TRAY_OK.load(Relaxed) {
+            // (пере)додаємо іконку: перший запуск, перезапуск провідника або попередня помилка
+            if tray_notify(hwnd, NIM_ADD, color, tip) {
+                TRAY_OK.store(true, Relaxed);
+            }
+        } else if changed && !tray_notify(hwnd, NIM_MODIFY, color, tip) {
+            TRAY_OK.store(false, Relaxed);
         }
     }
 }
@@ -693,13 +709,17 @@ fn tick(hwnd: HWND) {
         (view, d)
     });
 
+    tray_update(hwnd, view.color, &view.tip);
+    let mut view = view;
+    if !TRAY_OK.load(Relaxed) {
+        view.upd += &format!("\r\nІконку в треї не створено (код {}).", TRAY_ERR.load(Relaxed));
+    }
     set_text(L_Q, &view.q);
     set_text(L_STATE, &view.state);
     set_text(L_NEXT, &view.next);
     set_text(L_DAY, &view.day);
     set_text(L_UPD, &view.upd);
     STATE_COLOR.store(view.color, Relaxed);
-    tray_update(hwnd, view.color, &view.tip, false);
     unsafe {
         InvalidateRect(hw(L_STATE), null(), 1);
     }
@@ -865,15 +885,24 @@ unsafe fn on_create(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg != 0 && msg == TASKBAR_MSG.load(Relaxed) {
+        TRAY_OK.store(false, Relaxed); // провідник перезапустився — додамо іконку знову
+        tick(hwnd);
+        return 0;
+    }
     match msg {
         WM_CREATE => {
             on_create(hwnd);
-            tray_update(hwnd, 0x888888, "Світло", true);
+            tray_update(hwnd, 0x888888, "Світло");
             tick(hwnd);
             0
         }
         WM_CLOSE => {
-            ShowWindow(hwnd, SW_HIDE); // згортаємо в трей, програма продовжує працювати
+            if TRAY_OK.load(Relaxed) {
+                ShowWindow(hwnd, SW_HIDE); // у трей; програма працює далі
+            } else {
+                ShowWindow(hwnd, SW_MINIMIZE); // без трею не ховаємо, щоб вікно не загубилось
+            }
             0
         }
         WM_TRAY => {
@@ -943,6 +972,7 @@ fn main() {
             }
             return;
         }
+        TASKBAR_MSG.store(RegisterWindowMessageW(w("TaskbarCreated").as_ptr()), Relaxed);
         ST.with(|c| *c.borrow_mut() = load_state());
         let hi = GetModuleHandleW(null());
         let cls = w(CLASS_NAME);
